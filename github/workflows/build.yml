@@ -1,0 +1,100 @@
+name: Build Android app
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: "Version code (1 for the first upload, then 2, 3, 4 ...)"
+        required: true
+        default: "1"
+      version_name:
+        description: "Version name (for example 1.0.0)"
+        required: true
+        default: "1.0.0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bookreader-android
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack the project zip
+        working-directory: .
+        run: unzip -q BookReader-android-project.zip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install Capacitor
+        run: npm install
+
+      - name: Create the Android project
+        run: |
+          npx cap add android
+          npx cap sync android
+
+      - name: Put in the app icons
+        run: cp -r android-res/* android/app/src/main/res/
+
+      - name: Set version
+        run: |
+          sed -i "s/versionCode [0-9]*/versionCode ${{ inputs.version_code }}/" android/app/build.gradle
+          sed -i "s/versionName \"[^\"]*\"/versionName \"${{ inputs.version_name }}\"/" android/app/build.gradle
+          grep -n "versionCode\|versionName" android/app/build.gradle
+
+      - name: Build test APK and release bundle
+        working-directory: bookreader-android/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug bundleRelease --no-daemon
+
+      - name: Get the upload key
+        id: key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_PASSWORD" ]; then echo "::error::Add the secret KEYSTORE_PASSWORD first"; exit 1; fi
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > upload.keystore
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            keytool -genkeypair -v -keystore upload.keystore -storepass "$KEYSTORE_PASSWORD" -keypass "$KEYSTORE_PASSWORD" \
+              -alias upload -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Book Reader, O=MRALIAPPS, C=PK"
+            mkdir -p newkey && base64 -w0 upload.keystore > newkey/KEYSTORE_BASE64.txt
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Sign the bundle
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/bundle/release/app-release.aab out/BookReader.aab
+          jarsigner -sigalg SHA256withRSA -digestalg SHA-256 -keystore upload.keystore -storepass "$KEYSTORE_PASSWORD" -keypass "$KEYSTORE_PASSWORD" out/BookReader.aab upload
+          jarsigner -verify out/BookReader.aab | head -3
+          cp android/app/build/outputs/apk/debug/app-debug.apk out/BookReader-test.apk
+
+      - name: Download - Play Store bundle and test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: BookReader-files
+          path: bookreader-android/out/*
+
+      - name: Download - NEW upload key (save it safely)
+        if: steps.key.outputs.new == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEW-UPLOAD-KEY-save-this
+          path: |
+            bookreader-android/upload.keystore
+            bookreader-android/newkey/KEYSTORE_BASE64.txt
